@@ -40,7 +40,7 @@ SKIP_PATH = os.path.join(DATA_DIR, "gendata.skip")
 
 CANON_ARCHES = [
     "x86_64", "aarch64", "riscv64", "powerpc64", "sparc64",
-    "s390x", "ppc64le", "loongarch64", "i386",
+    "s390x", "ppc64le", "loongarch64", "i386", "powerpc", "alpha",
 ]
 
 CHECK = "\u2705"  # white heavy check mark
