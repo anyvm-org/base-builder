@@ -456,6 +456,37 @@ def qemu_version(qemu_bin):
     return _qemu_versions[qemu_bin]
 
 
+# NetBSD releases whose kernel overflows its FPU save area when the guest
+# sees Intel AMX state; see netbsd_amx_mask().
+NETBSD_AMX_XSAVE_RELEASES = ("8.0", "8.1", "8.2", "9.0", "9.1", "9.2", "9.3",
+                             "9.4", "10.0", "10.1")
+
+
+def netbsd_amx_mask(osname, release):
+    """Returns ",-amx-tile" to append to a KVM "-cpu host" string, or "".
+
+    Same rule as anyvm.py's netbsd_amx_mask(): NetBSD before 9.5 / 10.2
+    sizes its FPU save area from CPUID leaf 0xD ECX, which on an Intel AMX
+    host includes the 8 KB TILEDATA area; the save area overflows the PCB
+    and the kernel (installer included) panics while forking init. Fixed
+    upstream by "PR 57661: limit extended CPU state save to supported
+    features" (netbsd-9 pullup #1954, netbsd-10 #1118). "-amx-tile" drops
+    only the AMX state from the guest's leaf 0xD (61 of 62 first-try boots
+    on AMX GitHub runners, 0 of 8 without). The property exists since QEMU
+    7.0; older QEMU rejects it and never exposes AMX state anyway, so it is
+    skipped there and on an unknown version. Masking a feature the host
+    lacks is a no-op. The version is probed only for affected releases.
+    8.x sizes the area the same way (netbsd-8 identcpu.c reads leaf 0xD
+    ECX) and was never fixed; its confs are shelved, listed from the source.
+    """
+    if osname != "netbsd" or release not in NETBSD_AMX_XSAVE_RELEASES:
+        return ""
+    ver = qemu_version(resolve_qemu_bin())
+    if ver is None or ver < (7, 0):
+        return ""
+    return ",-amx-tile"
+
+
 def hvf_supported():
     if not is_darwin():
         return False
@@ -1617,6 +1648,9 @@ def build_qemu_args(media_kind=None, media_path=None):
                             ",-avx512-bf16,-avx512-fp16,-avx512-vp2intersect")
                     log("Nested AMD KVM detected: dropping the AVX512 family "
                         "from -cpu host")
+                # Pre-9.5/10.2 NetBSD panics on AMX hosts; see
+                # netbsd_amx_mask(). A VM_CPU_MODEL pin overrides.
+                cpu += netbsd_amx_mask(osname, env("VM_RELEASE"))
         elif accel == "hvf":
             cpu = "host,+rdrand,+rdseed"
         else:
