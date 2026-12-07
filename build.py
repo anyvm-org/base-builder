@@ -492,6 +492,18 @@ def host_nested_amd_with_avx512():
 
 
 def qemu_accel():
+    # VM_ACCEL pins the accelerator (kvm / hvf / tcg) instead of the host-aware
+    # pick below. Meant for debugging a guest that misbehaves under one
+    # accelerator (libernt BSODs under nested AMD KVM in WSL2 while TCG and
+    # WHPX boot it fine) -- set it in the environment for a local run, or in
+    # a conf when a guest must never use hardware acceleration. An unknown
+    # value is fatal rather than silently falling back.
+    forced = env("VM_ACCEL")
+    if forced:
+        if forced not in ("kvm", "hvf", "tcg"):
+            log("FATAL: VM_ACCEL=%s is not one of kvm, hvf, tcg" % forced)
+            sys.exit(1)
+        return forced
     a = env("VM_ARCH") or "x86_64"
     if a in ("riscv64", "s390x", "loongarch64", "powerpc", "alpha"):
         return "tcg"
@@ -1033,7 +1045,9 @@ def build_qemu_args(media_kind=None, media_path=None):
     # Haiku, Windows and ReactOS (an NT reimplementation, same convention)
     # read the RTC as local time, not UTC; using UTC there offsets the wall
     # clock by the timezone (TLS / cert breakage). Mirrors anyvm.py:5173-5176.
-    rtc_base = ("localtime" if osname in ("windows", "reactos", "haiku")
+    # LiberNT is a ReactOS fork and follows the same NT convention.
+    rtc_base = ("localtime" if osname in ("windows", "reactos", "libernt",
+                                          "haiku")
                 else "utc")
     # ReactOS is the one guest that must NOT get driftfix. Its HAL sizes every
     # busy-wait from the loop iterations counted between two RTC (IRQ8)
@@ -1053,10 +1067,10 @@ def build_qemu_args(media_kind=None, media_path=None):
     # calibrates its own delay loops from timer interrupts. Every boot that
     # has been verified for this guest ran without driftfix, so do not start
     # adding it on the strength of it "probably being a no-op".
-    # alpha too, for a plainer reason: QEMU refuses to start ("the 'slew'
-    # policy is only available for x86 machines").
+    # LiberNT is a ReactOS fork with the same HAL lineage, and every boot
+    # verified for it (TCG, WHPX) ran without driftfix -- keep it that way.
     rtc_opts = ("base=%s,clock=host" % rtc_base
-                if osname in ("reactos", "riscos") or arch == "alpha"
+                if osname in ("reactos", "libernt", "riscos") or arch == "alpha"
                 else "base=%s,clock=host,driftfix=slew" % rtc_base)
     # VM_MEMORY honours per-conf overrides; the default 6144 covers the
     # bulk of guests. RISC-V virt machines place the FDT blob near the top
@@ -1096,8 +1110,10 @@ def build_qemu_args(media_kind=None, media_path=None):
     # CCW bus (its branch adds virtio-rng-ccw instead). Mirrors anyvm.py:5627.
     # armv7 (raspi2b) is excluded for a blunter reason than the others: the
     # Raspberry Pi has no PCI bus at all, so QEMU aborts at launch rather than
-    # merely confusing the guest.
-    if (osname not in ("solaris", "reactos")
+    # merely confusing the guest. LiberNT (a ReactOS fork) inherits the same
+    # New Hardware Wizard, and every boot verified for it ran without the
+    # device, so it is skipped there too.
+    if (osname not in ("solaris", "reactos", "libernt")
             and arch not in ("sparc64", "s390x", "armv7", "powerpc", "alpha")):
         a += ["-object", "rng-builtin,id=rng0",
               "-device", "virtio-rng-pci,rng=rng0,max-bytes=1024,period=1000"]
@@ -1165,16 +1181,25 @@ def build_qemu_args(media_kind=None, media_path=None):
             vga = "virtio-gpu-pci"
         a += ["-device", vga]
         a += ["-drive", "file=%s,format=qcow2,if=none,id=disk0,discard=unmap,detect-zeroes=unmap" % qcow]
+        # Main disk device. virtio-blk unless the conf asks for NVMe
+        # (VM_DISK=nvme): LiberNT's arm64 build has no virtio-blk driver --
+        # on virtio-blk its kernel bug-checks in IopMarkBootPartition -- but
+        # ships stornvme.sys and boots from an NVMe disk. The serial is
+        # required by QEMU's nvme device.
+        if dif == "nvme":
+            disk_dev = "nvme,drive=disk0,serial=anyvm-disk0"
+        else:
+            disk_dev = "virtio-blk-pci,drive=disk0"
         if media_kind == "disk":
             a += ["-drive", "file=%s,format=raw,if=none,id=inst0" % media_path]
             a += ["-device", "virtio-blk-pci,drive=inst0,bootindex=0"]
-            a += ["-device", "virtio-blk-pci,drive=disk0,bootindex=1"]
+            a += ["-device", "%s,bootindex=1" % disk_dev]
         elif media_kind == "cdrom":
             a += ["-drive", "file=%s,format=raw,if=none,id=inst0,media=cdrom" % media_path]
             a += ["-device", "usb-storage,drive=inst0,bootindex=0"]
-            a += ["-device", "virtio-blk-pci,drive=disk0,bootindex=1"]
+            a += ["-device", "%s,bootindex=1" % disk_dev]
         else:
-            a += ["-device", "virtio-blk-pci,drive=disk0,bootindex=0"]
+            a += ["-device", "%s,bootindex=0" % disk_dev]
         if not console:
             a += ["-device", "usb-kbd", "-device", "virtio-tablet-pci"]
 
@@ -1593,8 +1618,8 @@ def build_qemu_args(media_kind=None, media_path=None):
         # ReactOS has no virtio-balloon driver, and an unclaimed PCI device
         # makes it pop a modal "New Hardware Wizard" over the desktop that an
         # unattended build has nobody to dismiss. Same reasoning as the
-        # virtio-rng skip above.
-        if osname != "reactos":
+        # virtio-rng skip above (and the same for its fork, LiberNT).
+        if osname not in ("reactos", "libernt"):
             a += ["-device", "virtio-balloon-pci"]
         # CDROM / disk IDE-slot placement -- two layouts depending on whether
         # the main disk itself sits on the IDE bus.
@@ -1791,7 +1816,7 @@ def _profile_rng():
         # microvm has no PCI bus; the rng rides the MMIO virtio transport
         # (virtio-rng-device). Verified attaching as viornd0 on netbsd 11.0.
         return "mmio"
-    if (env("VM_OS_NAME") in ("solaris", "reactos")
+    if (env("VM_OS_NAME") in ("solaris", "reactos", "libernt")
             or arch in ("sparc64", "armv7", "powerpc", "alpha")):
         # armv7 is raspi2b, which has no PCI bus at all -- QEMU aborts at
         # launch rather than merely leaving the device unclaimed.
@@ -1840,9 +1865,9 @@ def _profile_balloon():
         # No PCI bus on microvm, so no virtio-balloon-pci (and no MMIO
         # balloon is attached either -- keep the device set minimal).
         return False
-    if env("VM_OS_NAME") == "reactos":
+    if env("VM_OS_NAME") in ("reactos", "libernt"):
         # No virtio-balloon driver; an unclaimed PCI device raises a modal
-        # New Hardware Wizard over the desktop.
+        # New Hardware Wizard over the desktop (LiberNT is a ReactOS fork).
         return False
     if arch in ("x86_64", "i386"):
         # i386 (hurd) runs through the same PC-class else-branch of
@@ -1932,6 +1957,14 @@ def build_guest_profile():
         cpu_cap = 1
         if arch == "i386":
             mem_cap = 2048
+    if osname == "libernt" and arch in ("", "x86_64"):
+        # LiberNT's HAL bug-checks in HalAllocateAdapterChannel (NULL
+        # spinlock in the map-register path) as soon as a 32-bit DMA device
+        # -- its e1000 or UHCI driver -- gets a buffer above 4 GB. On the
+        # `pc` machine RAM stays below the 4 GB line only up to 3.5 GB;
+        # measured 2026-11-28 under TCG: 2048 and 3072 MB boot, 3584 MB
+        # bug-checks every time. The conf's VM_MEMORY honours the same cap.
+        mem_cap = 3072
     profile = {
         "anyvm_profile_version": GUEST_PROFILE_VERSION,
         "os": osname,
@@ -1949,10 +1982,11 @@ def build_guest_profile():
         "firmware_kind": _profile_firmware_kind(),
         "qemu_min_version": _profile_qemu_min_version(),
         "balloon": _profile_balloon(),
-        # RTC epoch the guest expects: windows/reactos/haiku read the CMOS
-        # clock as local time, everything else as UTC. Mirrors
+        # RTC epoch the guest expects: windows/reactos/libernt/haiku read the
+        # CMOS clock as local time, everything else as UTC. Mirrors
         # build_qemu_args()'s rtc_base and anyvm.py's.
-        "rtc_base": ("localtime" if osname in ("windows", "reactos", "haiku")
+        "rtc_base": ("localtime" if osname in ("windows", "reactos",
+                                               "libernt", "haiku")
                      else "utc"),
         "console": bool(env("VM_USE_CONSOLE_BUILD")),
         # Remote-exec channel into the guest: "ssh" for everything except
@@ -2681,7 +2715,15 @@ def createVMFromVHD(sshport=None):
     osname = _check_osname("createVMFromVHD")
     if not osname: return 1
     vhd = wf("%s.qcow2" % osname)
-    must_run(["qemu-img", "resize", vhd, "+200G"], "qemu-img resize")
+    # VM_VHD_NO_RESIZE: the builder's prepareImage hook already grew the disk
+    # AND the partition/filesystem on it (libernt: its 1 GiB NTFS image is
+    # grown offline with ntfsresize before the first boot). Growing the
+    # virtual disk again here would only leave an unpartitioned tail.
+    if env("VM_VHD_NO_RESIZE"):
+        log("createVMFromVHD: VM_VHD_NO_RESIZE set, keeping %s as prepared"
+            % vhd)
+    else:
+        must_run(["qemu-img", "resize", vhd, "+200G"], "qemu-img resize")
     write_state(osname, "sshport", sshport or "22")
     log("createVMFromVHD: %s prepared (sshport=%s). startVM will boot it."
         % (vhd, sshport))
@@ -3677,6 +3719,10 @@ def run_hook(name):
                                is not guaranteed to have Python. Runs FIRST
                                so a host hook can build on the configured
                                guest (e.g. reboot it / rearrange disks).
+                               Bounded by GUEST_HOOK_MAX_SECONDS (conf
+                               override VM_GUEST_HOOK_MAX_SECONDS): running
+                               past it fails the build. Its exit status is
+                               logged, not checked.
 
       hooks/host_<name>.py  -- host-side, exec()'d into THIS module's globals.
                                The hook can call build.py functions directly
@@ -3705,11 +3751,23 @@ def run_hook(name):
         log(vm_sh)
         with open(vm_sh) as f:
             log(f.read())
+        limit = int(env("VM_GUEST_HOOK_MAX_SECONDS")
+                    or GUEST_HOOK_MAX_SECONDS.get(name,
+                                                  GUEST_HOOK_DEFAULT_MAX_SECONDS))
         with open(vm_sh, "rb") as f:
-            subprocess.run(
+            r = _ssh_run(
                 ["ssh", "-o", "SendEnv=VM_RELEASE",
                  globals().get("osname") or env("VM_OS_NAME"), "sh"],
-                stdin=f)
+                timeout=limit, stdin=f)
+        if getattr(r, "timed_out", False):
+            log("FATAL: guest hook %s did not finish within %d s "
+                "(VM_GUEST_HOOK_MAX_SECONDS); the guest is wedged"
+                % (vm_sh, limit))
+            sys.exit(1)
+        if r.returncode != 0:
+            # Not fatal: a guest hook's exit status was never checked
+            # before, so no green build shows which hooks exit nonzero.
+            log("guest hook %s exited %d" % (vm_sh, r.returncode))
         ran = True
     py = "hooks/host_%s.py" % name
     host_sh = "hooks/host_%s.sh" % name
@@ -3969,9 +4027,26 @@ def _ssh_run(argv, timeout=None, **kw):
     except subprocess.TimeoutExpired as exc:
         log("ssh command exceeded %d s and was killed: %s"
             % (timeout, " ".join(argv[1:]) or "(no command)"))
-        return subprocess.CompletedProcess(argv, 124,
-                                           exc.stdout or b"",
-                                           exc.stderr or b"")
+        cp = subprocess.CompletedProcess(argv, 124,
+                                         exc.stdout or b"",
+                                         exc.stderr or b"")
+        # rc 124 alone cannot tell this apart from a guest command that
+        # itself exits 124 (e.g. its own `timeout`).
+        cp.timed_out = True
+        return cp
+
+
+# Wall-clock ceilings for the in-guest scripts build.py pipes over ssh.
+# Crash backstops, >= 3x the slowest green run in the fleet's last three
+# Build runs (591 jobs, 2026-11-28): vm_postBuild.sh 1699 s (openindiana
+# 202604-build), vm_finalize.sh 894 s (openeuler 25.09-riscv64),
+# VM_EXTRA_SCRIPT 724 s (openbsd 8.0-kde6). Unbounded, a wedged
+# openbsd 7.9-sparc64 guest held vm_finalize.sh -- ~10 s when healthy --
+# for 5 h 40 m until GitHub cancelled the job (run 46105157848), and a
+# cancelled job is not retried by rerun.yml.
+GUEST_HOOK_MAX_SECONDS = {"postBuild": 5400, "finalize": 2700}
+GUEST_HOOK_DEFAULT_MAX_SECONDS = 5400
+EXTRA_SCRIPT_MAX_SECONDS = 2700
 
 
 def _ssh_ready_check(timeout=None):
@@ -4513,16 +4588,20 @@ def _enable_ssh_console_branch():
 def _send_env_check():
     """sanity-check that ssh SendEnv passes GITHUB_ANYVM through."""
     osname = env("VM_OS_NAME")
-    p = subprocess.run(
+    p = _ssh_run(
         ["ssh", osname, "sh", "-c", "env"], capture_output=True,
         env={**os.environ, "GITHUB_ANYVM": "1"})
+    if getattr(p, "timed_out", False):
+        log("SendEnv check: the guest did not answer; skipping the guest "
+            "diagnostics")
+        return False
     if b"GITHUB_" in p.stdout:
         log("SendEnv OK"); return True
     log("SendEnv is not working")
     log("===============env====")
     sh("env")
     log("=============ssh env==")
-    subprocess.call(["ssh", osname, "sh", "-c", "env"])
+    _ssh_run(["ssh", osname, "sh", "-c", "env"])
     log("=========check data===")
     sh("pwd; ls -lah .; ls -lah ~; ls -lah ~/.ssh")
     if os.path.exists(os.path.expanduser("~/.ssh/config")):
@@ -4530,11 +4609,43 @@ def _send_env_check():
     if os.path.exists(os.path.expanduser("~/.ssh/config.d")):
         sh("cat ~/.ssh/config.d/*")
     log("====== check data in vm====")
-    subprocess.call(["ssh", osname, "ls -lah"])
-    subprocess.call(["ssh", osname, "ls -lah .ssh"])
-    subprocess.call(["ssh", osname, "cat .ssh/*"])
-    subprocess.call(["ssh", osname, "cat /etc/ssh/sshd_config"])
+    _ssh_run(["ssh", osname, "ls -lah"])
+    _ssh_run(["ssh", osname, "ls -lah .ssh"])
+    _ssh_run(["ssh", osname, "cat .ssh/*"])
+    _ssh_run(["ssh", osname, "cat /etc/ssh/sshd_config"])
     return False
+
+
+def _run_extra_script(path, osname):
+    """Pipe VM_EXTRA_SCRIPT into the guest's sh and return its exit status:
+    124 when it ran past EXTRA_SCRIPT_MAX_SECONDS (conf override
+    VM_EXTRA_SCRIPT_MAX_SECONDS) and was killed. The relaxed keepalive keeps
+    a long CPU burst in the guest from dropping the connection."""
+    limit = int(env("VM_EXTRA_SCRIPT_MAX_SECONDS") or EXTRA_SCRIPT_MAX_SECONDS)
+    with open(path, "rb") as f:
+        return _ssh_run(["ssh", "-o", "SendEnv=VM_RELEASE",
+                         "-o", "ServerAliveInterval=30",
+                         "-o", "ServerAliveCountMax=20",
+                         osname, "sh"], timeout=limit, stdin=f).returncode
+
+
+def _show_guest_home(osname):
+    """Create ~/work in the verification guest and show its home directory
+    and sshd_config (haiku keeps both in its own places). Returns False as
+    soon as one command runs past its ceiling (the guest is wedged); other
+    exit codes are only shown."""
+    if osname == "haiku":
+        cmds = ["mkdir -p '$HOME/work'", "ls -lah '$HOME'"]
+        sshd_config = "/boot/system/settings/ssh/sshd_config"
+    else:
+        cmds = ["mkdir -p $HOME/work", "ls -lah $HOME"]
+        sshd_config = "/etc/ssh/sshd_config"
+    for c in cmds:
+        if getattr(_ssh_run(["ssh", osname, c]), "timed_out", False):
+            return False
+    log("======Show ssh config: ")
+    r = _ssh_run(["ssh", osname, "cat " + sshd_config])
+    return not getattr(r, "timed_out", False)
 
 
 def main(argv):
@@ -4770,6 +4881,11 @@ def main(argv):
         # "Connection ... closed by remote host", rc=255). Reboot once and
         # retry; a deterministic failure (a package that genuinely cannot
         # install) still fails the build on the second attempt.
+        #
+        # No wall-clock ceiling: green installs take up to 6343 s (openeuler
+        # 22.03-LTS-SP4-aarch64, run 45938579484). A 3x bound (about 5.3 h)
+        # would leave the retry below no time before GitHub's 6 h job
+        # limit, which already caps this step.
         inst_ok = False
         for inst_attempt in (1, 2):
             rc = subprocess.run(["ssh", "-o", "ServerAliveInterval=30",
@@ -4808,12 +4924,9 @@ def main(argv):
         # desktop, yet the build still went green and was published. Fail the
         # build on any non-zero rc so a desktop-less image is never shipped.
         # One failure is a failure -- no retry; rerun the job to recover from a
-        # transient repo-catalogue hiccup.
-        with open(extra, "rb") as f:
-            rc = subprocess.run(["ssh", "-o", "SendEnv=VM_RELEASE",
-                                 "-o", "ServerAliveInterval=30",
-                                 "-o", "ServerAliveCountMax=20",
-                                 osname, "sh"], stdin=f).returncode
+        # transient repo-catalogue hiccup. A script that runs past
+        # EXTRA_SCRIPT_MAX_SECONDS is killed and fails the same way (rc 124).
+        rc = _run_extra_script(extra, osname)
         if rc != 0:
             log("VM_EXTRA_SCRIPT %s FAILED rc=%d; aborting (refusing to ship "
                 "an image whose extra script did not complete)" % (extra, rc))
@@ -4985,16 +5098,9 @@ def main(argv):
             return 1
         if not _send_env_check():
             return 1
-        if osname == "haiku":
-            subprocess.call(["ssh", osname, "mkdir -p '$HOME/work'"])
-            subprocess.call(["ssh", osname, "ls -lah '$HOME'"])
-            log("======Show ssh config: ")
-            subprocess.call(["ssh", osname, "cat /boot/system/settings/ssh/sshd_config"])
-        else:
-            subprocess.call(["ssh", osname, "mkdir -p $HOME/work"])
-            subprocess.call(["ssh", osname, "ls -lah $HOME"])
-            log("======Show ssh config: ")
-            subprocess.call(["ssh", osname, "cat /etc/ssh/sshd_config"])
+        if not _show_guest_home(osname):
+            log("verification FAILED: the guest stopped answering ssh")
+            return 1
 
         # Actually RUN rsync in the guest -- do not merely name the package.
         # This block used to log "Checking the packages: <names>" and then
