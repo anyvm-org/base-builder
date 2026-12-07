@@ -999,20 +999,35 @@ AARCH64_EFI_CANDIDATES = []
 def _fetch_kernel(link, what):
     """Download a kernel a conf names by URL (gunzipped if it ends in .gz) once
     per build, and return its local path. Used by guests whose firmware cannot
-    boot from the installed disk (alpha: no SRM)."""
+    boot from the installed disk (alpha: no SRM).
+
+    The file is named after the release, the arch and the URL, so a local
+    build never boots a kernel that a build of another release, or of the
+    same conf before its URL changed, left in WORKDIR. It is written through
+    a .part file renamed into place, so a download or gunzip cut short
+    leaves nothing that the exists() check would reuse, and an empty result
+    stops the build instead of booting nothing."""
     if not link:
         log("FATAL: VM_ARCH=%s needs a %s kernel URL in the conf"
             % (env("VM_ARCH"), what))
         sys.exit(1)
-    out = wf("kernel-%s" % what)
+    out = wf("%s-%s-%s-kernel-%s-%s" % (
+        env("VM_OS_NAME"), env("VM_RELEASE"), env("VM_ARCH"), what,
+        hashlib.sha256(link.encode("utf-8")).hexdigest()[:12]))
     if not os.path.exists(out):
+        part = out + ".part"
         if link.endswith(".gz"):
-            download(link, out + ".gz")
-            with gzip.open(out + ".gz", "rb") as fi, open(out, "wb") as fo:
+            download(link, part + ".gz")   # exits the build on failure
+            with gzip.open(part + ".gz", "rb") as fi, open(part, "wb") as fo:
                 shutil.copyfileobj(fi, fo)
-            os.remove(out + ".gz")
+            os.remove(part + ".gz")
         else:
-            download(link, out)
+            download(link, part)
+        if os.path.getsize(part) == 0:
+            os.remove(part)
+            log("FATAL: the %s kernel from %s is empty" % (what, link))
+            sys.exit(1)
+        os.replace(part, out)
     return out
 
 
@@ -1538,6 +1553,14 @@ def build_qemu_args(media_kind=None, media_path=None):
             if env("VM_INSTALL_KERNEL_APPEND"):
                 a += ["-append", env("VM_INSTALL_KERNEL_APPEND")]
         else:
+            # The kernel cannot find its root on its own here: without
+            # VM_KERNEL_APPEND it would boot with -append "" and ask for one,
+            # and the profile would ship an empty kernel_append to anyvm
+            # (which refuses a blank one too).
+            if not env("VM_KERNEL_APPEND").strip():
+                log("FATAL: VM_ARCH=alpha needs VM_KERNEL_APPEND "
+                    "(the root device, e.g. root=/dev/wd0a)")
+                sys.exit(1)
             a += ["-kernel", _fetch_kernel(env("VM_KERNEL_LINK"), "run"),
                   "-append", env("VM_KERNEL_APPEND")]
 
@@ -1950,6 +1973,11 @@ def build_guest_profile():
         mem_cap = 256
         cpu_cap = 1
     if arch == "alpha":
+        # One CPU. clipper takes up to 4 and NetBSD/alpha 11.1 GENERIC brings
+        # all 4 online under TCG, but with more than one sshd now and then
+        # rejects its own config at boot ("/etc/ssh/sshd_config line 32:
+        # invalid time value", for LoginGraceTime 600) and the boot never
+        # reaches ssh: 2 of about 20 boots with -smp 4, 0 of 12 with -smp 1.
         cpu_cap = 1
     if osname == "hurd":
         # Stock gnumach is uniprocessor (SMP is an experimental add-on
@@ -2599,11 +2627,11 @@ def setup(install_ocr=None):
                         "qemu-system-sparc"], env=apt_env)
         if env("VM_ARCH") == "powerpc":
             # qemu-system-ppc (mac99 + OpenBIOS) is in the same package.
-            _run_quiet(["sudo", "-E", "apt-get", "install", "-y", "-q", "--no-install-recommends",
+            _run_quiet(apt_cmd + ["install", "-y", "-q", "--no-install-recommends",
                         "qemu-system-ppc"], env=apt_env)
         if env("VM_ARCH") == "alpha":
             # qemu-system-alpha (clipper, built-in PALcode) is in qemu-system-misc.
-            _run_quiet(["sudo", "-E", "apt-get", "install", "-y", "-q", "--no-install-recommends",
+            _run_quiet(apt_cmd + ["install", "-y", "-q", "--no-install-recommends",
                         "qemu-system-misc"], env=apt_env)
         if env("VM_ARCH") in ("powerpc64", "powerpc64le", "ppc64", "ppc64le"):
             # qemu-system-ppc64 (pseries machine) ships in the qemu-system-ppc
