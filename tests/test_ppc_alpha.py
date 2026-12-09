@@ -232,11 +232,18 @@ class AlphaQemuArgsTest(InTempDir):
         # NetBSD's cmdide(4) can stop all I/O on wd0 after a FLUSH CACHE, so
         # the disk is sd0 on an mptsas1068 in both boots; only the install
         # CD is on the CMD646.
+        # The controller, the qcow2 backend and the disk come as one run, and
+        # before the NIC: anyvm.py attaches the disk before it adds the NIC,
+        # so the image runs on the PCI slots it was installed on.
         for media in ((None, None), ("cdrom", "netbsd.iso")):
             with self.subTest(media=media[0]):
                 argv = self.qemu_args(*media, VM_KERNEL_APPEND="root=/dev/sd0a")
-                self.assert_seq(argv, ["-device", "mptsas1068,id=scsi0"])
-                self.assert_seq(argv, ["-device", "scsi-hd,drive=disk0,bus=scsi0.0"])
+                self.assert_seq(argv, [
+                    "-device", "mptsas1068,id=scsi0",
+                    "-drive", "file=%s,format=qcow2,if=none,id=disk0"
+                    % build.wf("netbsd.qcow2"),
+                    "-device", "scsi-hd,drive=disk0,bus=scsi0.0",
+                    "-device", "e1000,netdev=net0"])
                 drives = [a for a in argv if a.startswith("file=")]
                 self.assertEqual([d for d in drives if "if=ide" in d],
                                  [d for d in drives if "media=cdrom" in d])
@@ -248,7 +255,9 @@ class AlphaQemuArgsTest(InTempDir):
                 with self.assertRaises(SystemExit):
                     self.qemu_args(VM_KERNEL_APPEND=append)
                 self.assertEqual(self.fetched, [])
-                self.assertTrue(self.log.has("FATAL: VM_ARCH=alpha needs VM_KERNEL_APPEND"))
+                self.assertTrue(self.log.has(
+                    "FATAL: VM_ARCH=alpha needs VM_KERNEL_APPEND "
+                    "(the root device, e.g. root=/dev/sd0a)"))
 
     def test_install_boot_uses_only_the_install_append(self):
         argv = self.qemu_args("cdrom", "netbsd.iso",
