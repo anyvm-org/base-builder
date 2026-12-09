@@ -222,11 +222,24 @@ class AlphaQemuArgsTest(InTempDir):
                         "%r not in %r" % (seq, argv))
 
     def test_run_boot_loads_kernel_with_root_append(self):
-        argv = self.qemu_args(VM_KERNEL_APPEND="root=/dev/wd0a")
+        argv = self.qemu_args(VM_KERNEL_APPEND="root=/dev/sd0a")
         self.assert_seq(argv, ["-machine", "clipper,graphics=off"])
         self.assert_seq(argv, ["-kernel", "kernel-run",
-                               "-append", "root=/dev/wd0a"])
+                               "-append", "root=/dev/sd0a"])
         self.assertEqual(self.fetched, [("https://x/netbsd-GENERIC.gz", "run")])
+
+    def test_disk_is_scsi_and_not_on_the_cmd646(self):
+        # NetBSD's cmdide(4) can stop all I/O on wd0 after a FLUSH CACHE, so
+        # the disk is sd0 on an mptsas1068 in both boots; only the install
+        # CD is on the CMD646.
+        for media in ((None, None), ("cdrom", "netbsd.iso")):
+            with self.subTest(media=media[0]):
+                argv = self.qemu_args(*media, VM_KERNEL_APPEND="root=/dev/sd0a")
+                self.assert_seq(argv, ["-device", "mptsas1068,id=scsi0"])
+                self.assert_seq(argv, ["-device", "scsi-hd,drive=disk0,bus=scsi0.0"])
+                drives = [a for a in argv if a.startswith("file=")]
+                self.assertEqual([d for d in drives if "if=ide" in d],
+                                 [d for d in drives if "media=cdrom" in d])
 
     def test_run_boot_without_append_is_fatal(self):
         for append in ("", "   "):
@@ -240,10 +253,10 @@ class AlphaQemuArgsTest(InTempDir):
     def test_install_boot_uses_only_the_install_append(self):
         argv = self.qemu_args("cdrom", "netbsd.iso",
                               VM_INSTALL_KERNEL_APPEND="-s",
-                              VM_KERNEL_APPEND="root=/dev/wd0a")
+                              VM_KERNEL_APPEND="root=/dev/sd0a")
         self.assert_seq(argv, ["-kernel", "kernel-install", "-append", "-s"])
         self.assertIn("file=netbsd.iso,format=raw,if=ide,index=1,media=cdrom", argv)
-        self.assertNotIn("root=/dev/wd0a", argv)
+        self.assertNotIn("root=/dev/sd0a", argv)
 
     def test_install_boot_does_not_need_run_append(self):
         argv = self.qemu_args("cdrom", "netbsd.iso", VM_KERNEL_APPEND="")
@@ -259,11 +272,12 @@ class GuestProfileTest(InTempDir):
             return build.build_guest_profile()
 
     def test_alpha_stays_one_cpu(self):
-        p = self.profile(VM_KERNEL_APPEND="root=/dev/wd0a", **ALPHA_ENV)
+        p = self.profile(VM_KERNEL_APPEND="root=/dev/sd0a", **ALPHA_ENV)
         self.assertEqual(p["cpu_cap"], 1)
         self.assertIsNone(p["mem_cap_mb"])
         self.assertEqual(p["kernel_asset"], "netbsd-11.1-alpha-kernel")
-        self.assertEqual(p["kernel_append"], "root=/dev/wd0a")
+        self.assertEqual(p["kernel_append"], "root=/dev/sd0a")
+        self.assertEqual(p["disk_if"], "scsi")
 
     def test_powerpc_stays_one_cpu_256mb(self):
         p = self.profile(VM_OS_NAME="netbsd", VM_RELEASE="11.1",
